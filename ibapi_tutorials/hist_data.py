@@ -35,11 +35,18 @@ app.connect("127.0.0.1", port, 0)
 threading.Thread(target=app.run).start()
 time.sleep(1)
 
-mycontract = Contract()
+'''mycontract = Contract()
 mycontract.symbol = "PLTR"
 mycontract.secType = "STK"
 mycontract.exchange = "SMART"
+mycontract.currency = "USD"'''
+
+'''mycontract = Contract()
+mycontract.symbol = "ES"
+mycontract.secType = "FUT"
+mycontract.exchange = "CME"
 mycontract.currency = "USD"
+mycontract.lastTradeDateOrContractMonth = "202512"'''
 
 # 1 is UTC(str, more manual), 2 is epoch(int, for automated) for last integer
 app.reqHeadTimeStamp(app.nextId(), mycontract, "TRADES", 1, 2)

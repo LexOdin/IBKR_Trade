@@ -12,6 +12,8 @@ import threading
 import urllib.parse
 import urllib.request
 
+from typing import List
+
 import backtrader as bt
 import matplotlib.pyplot as plt
 from ibapi.client import EClient
@@ -30,13 +32,13 @@ TODATE = dt.datetime(2025, 12, 31)
 TRADE_START = FROMDATE.date()
 TRADE_END = TODATE.date()
 
-RSI_PERIOD = 84
+RSI_PERIOD = 24
 RSI_LOW = 10.0
 RSI_HIGH = 90.0
 BUY_SPEED = 2
 SELL_SPEED = 2
 
-DATA_CSV = "es_2025_daily.csv"
+DATA_CSV = "backtrader_examples/es_2025_daily.csv"
 SOFR_API = "https://markets.newyorkfed.org/api/rates/secured/sofr/search.json"
 
 
@@ -391,7 +393,7 @@ def _sofr_for_date(d, sofr_dates, sofr_series):
     return sofr_series[sofr_dates[0]]
 
 
-def main(tickers: List[String]):
+def main(tickers: List):
     histories = fetch_histories(tickers, FROMDATE.date(), TODATE.date())
     sofr_series = histories.get("SOFR", {})
 
@@ -476,4 +478,4 @@ def main(tickers: List[String]):
 
 
 if __name__ == "__main__":
-    main(["MBT","ES", "ZN", "JPY", "SOFR"])
+    main(["MBT", "SOFR"])

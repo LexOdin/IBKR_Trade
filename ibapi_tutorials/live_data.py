@@ -86,15 +86,15 @@ mycontract.exchange = "SMART"
 mycontract.primaryExchange = "NASDAQ"'''
 
 # Future
-mycontract.symbol = "JPY"
+mycontract.symbol = "ES"
 mycontract.secType = "FUT"
 mycontract.currency = "USD"
 # no smart routing for futures
 mycontract.exchange = "CME" 
 # March 2026 contract month (H = March)
-#mycontract.lastTradeDateOrContractMonth = "202603"
+mycontract.lastTradeDateOrContractMonth = "202603"
 ## Alternative: use the local symbol instead of expiry
-mycontract.localSymbol = "6JJ6"
+#mycontract.localSymbol = "6JJ6"
 
 # Option
 '''mycontract.symbol = "SPX"
