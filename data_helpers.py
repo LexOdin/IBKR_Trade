@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import math
 import hashlib
+import time
 from pathlib import Path
 from typing import Optional
 
@@ -10,9 +11,14 @@ import pandas as pd
 import matplotlib.dates as mdates
 import matplotlib.pyplot as plt
 import tensorflow as tf
+from dateutil import tz as dateutil_tz
+try:
+    from tqdm import tqdm
+except ImportError:
+    tqdm = None
 
 from ibapi.contract import Contract
-from ibapi_tutorials.ibapi_utils import fetch_historical_dataframe
+from ibapi_tutorials.ibapi_utils import fetch_historical_dataframe, fetch_historical_ticks_dataframe
 
 
 _fred = None
@@ -60,9 +66,11 @@ def fetch_ib_bars_range(
     client_id: int = 0,
     cache_dir: Optional[str] = "ib_cache",
     log_progress: bool = True,
+    log_prefix: Optional[str] = None,
     tz: str = "UTC",
     debug: bool = False,
 ) -> pd.DataFrame:
+    prefix = f"[{log_prefix}] " if log_prefix else ""
     def _normalize_unix_date(frame: pd.DataFrame) -> pd.DataFrame:
         if "date" not in frame.columns:
             return frame
@@ -86,16 +94,101 @@ def fetch_ib_bars_range(
             return frame
         return frame
 
+    def _min_bars_for_size() -> int:
+        bs = bar_size.lower()
+        if "hour" in bs:
+            return 8
+        return 1
+
+    def _bar_count(frame: pd.DataFrame) -> int:
+        if "date" in frame.columns:
+            return int(frame["date"].nunique())
+        return int(len(frame))
+
     def _cache_is_valid(frame: pd.DataFrame) -> bool:
+        if "__empty_ok" in frame.columns and len(frame) == 0:
+            return True
         if "date" not in frame.columns:
             return False
         s_num = pd.to_numeric(frame["date"], errors="coerce")
         if not s_num.notna().any():
             return False
         if "hour" in bar_size.lower():
-            aligned = (s_num.dropna() % 3600 == 0).all()
-            return bool(aligned)
+            offsets = (s_num.dropna() % 3600)
+            aligned = ((offsets == 0) | (offsets == 1800)).all()
+            if not bool(aligned):
+                return False
+        min_bars = _min_bars_for_size()
+        if min_bars > 1:
+            if "__sparse_ok" in frame.columns:
+                return True
+            return _bar_count(frame) >= min_bars
         return True
+
+    def _is_continuous(contract_obj: Contract) -> bool:
+        return getattr(contract_obj, "secType", "").upper() == "CONTFUT"
+
+    def _contfut_end_filter() -> datetime:
+        tzinfo = start_date.tzinfo or end_date.tzinfo
+        now = datetime.now(tz=tzinfo) if tzinfo else datetime.utcnow()
+        return min(end_date, now)
+
+    if _is_continuous(contract):
+        end_cap = _contfut_end_filter()
+        if cache_dir:
+            Path(cache_dir).mkdir(parents=True, exist_ok=True)
+            key = f"{contract.symbol}|{contract.secType}|{contract.exchange}|{contract.currency}|{getattr(contract,'lastTradeDateOrContractMonth','')}"
+            key += f"|{bar_size}|{duration_unit}|{what_to_show}|{use_rth}|{format_date}|{tz}"
+            digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+            cache_path = Path(cache_dir) / f"contfut_{digest}.csv"
+            if cache_path.exists():
+                cached = pd.read_csv(cache_path)
+                cached = _normalize_unix_date(cached)
+                if _cache_is_valid(cached):
+                    start_unix = int(start_date.timestamp())
+                    end_unix = int(end_cap.timestamp())
+                    if "date" in cached.columns and cached["date"].notna().any():
+                        if is_intraday_bar_size(bar_size):
+                            return cached[(cached["date"] >= start_unix) & (cached["date"] <= end_unix)].copy()
+                        min_unix = int(pd.to_numeric(cached["date"], errors="coerce").min())
+                        max_unix = int(pd.to_numeric(cached["date"], errors="coerce").max())
+                        if min_unix <= start_unix and max_unix >= end_unix:
+                            return cached[(cached["date"] >= start_unix) & (cached["date"] <= end_unix)].copy()
+
+        if is_intraday_bar_size(bar_size):
+            total_seconds = int((end_cap - start_date).total_seconds())
+            if total_seconds > 86400:
+                if log_progress:
+                    print(f"{prefix}[ib] contfut intraday capped to 1 D for {contract.symbol} {bar_size}")
+                duration = "1 D"
+            else:
+                duration = f"{max(1, total_seconds)} S"
+        else:
+            duration = compute_duration(start_date, end_cap, duration_unit)
+        df = fetch_ib_bars(
+            contract=contract,
+            end_date=end_cap,
+            duration=duration,
+            bar_size=bar_size,
+            what_to_show=what_to_show,
+            use_rth=use_rth,
+            format_date=format_date,
+            client_id=client_id,
+            tz=tz,
+            debug=debug,
+        )
+        if "date" in df.columns:
+            df = df.drop_duplicates(subset=["date"]).sort_values("date")
+            df = _normalize_unix_date(df)
+            start_unix = int(start_date.timestamp())
+            end_unix = int(end_cap.timestamp())
+            df = df[(df["date"] >= start_unix) & (df["date"] <= end_unix)]
+        if cache_dir and "date" in df.columns and df["date"].notna().any():
+            if "is_generated" not in df.columns:
+                df = df.copy()
+                df["is_generated"] = 0
+            df.to_csv(cache_path, index=False)
+        return df
 
     if not is_intraday_bar_size(bar_size):
         duration = compute_duration(start_date, end_date, duration_unit)
@@ -112,18 +205,141 @@ def fetch_ib_bars_range(
             debug=debug,
         )
 
-    cache_path = None
+    def _day_floor(dt: datetime) -> datetime:
+        return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
     if cache_dir:
         Path(cache_dir).mkdir(parents=True, exist_ok=True)
         key = f"{contract.symbol}|{contract.secType}|{contract.exchange}|{contract.currency}|{getattr(contract,'lastTradeDateOrContractMonth','')}"
-        key += f"|{start_date.isoformat()}|{end_date.isoformat()}|{bar_size}|{duration_unit}|{what_to_show}|{use_rth}|{format_date}"
+        key += f"|{bar_size}|{duration_unit}|{what_to_show}|{use_rth}|{format_date}|{tz}"
         digest = hashlib.md5(key.encode("utf-8")).hexdigest()
-        cache_path = Path(cache_dir) / f"{digest}.csv"
-        if cache_path.exists():
-            cached = pd.read_csv(cache_path)
-            cached = _normalize_unix_date(cached)
-            if "date" in cached.columns and cached["date"].notna().any() and _cache_is_valid(cached):
-                return cached
+        data = []
+        day_cursor = _day_floor(start_date)
+        day_end = _day_floor(end_date) + timedelta(days=1)
+        while day_cursor < day_end:
+            day_key = day_cursor.strftime("%Y%m%d")
+            cache_path = Path(cache_dir) / f"intraday_{digest}_{day_key}.csv"
+            cached = None
+            if cache_path.exists():
+                cached = pd.read_csv(cache_path)
+                cached = _normalize_unix_date(cached)
+                if _cache_is_valid(cached):
+                    if log_progress:
+                        if "date" in cached.columns and cached["date"].notna().any():
+                            min_unix = int(pd.to_numeric(cached["date"], errors="coerce").min())
+                            max_unix = int(pd.to_numeric(cached["date"], errors="coerce").max())
+                            print(f"{prefix}[cache] hit {contract.symbol} {bar_size} {day_cursor.date()} rows={len(cached)} range={min_unix}->{max_unix}")
+                        else:
+                            print(f"{prefix}[cache] hit {contract.symbol} {bar_size} {day_cursor.date()} rows=0 (empty)")
+                    data.append(cached)
+                    day_cursor += timedelta(days=1)
+                    continue
+                if log_progress:
+                    rows = len(cached)
+                    print(f"{prefix}[cache] invalid {contract.symbol} {bar_size} {day_cursor.date()} rows={rows}")
+
+            if log_progress:
+                print(f"{prefix}[cache] miss {contract.symbol} {bar_size} {day_cursor.date()} -> {cache_path} -> querying IB")
+                print(f"{prefix}[ib] day {contract.symbol} {bar_size} {day_cursor.date()}")
+            day_fetch_end = day_cursor + timedelta(days=1)
+            min_bars = _min_bars_for_size()
+            try:
+                if log_progress:
+                    print(f"{prefix}[ib] request {contract.symbol} {bar_size} {day_cursor.date()} what={what_to_show}")
+                t0 = time.monotonic()
+                df = fetch_ib_bars(
+                    contract=contract,
+                    end_date=day_fetch_end,
+                    duration="1 D",
+                    bar_size=bar_size,
+                    what_to_show=what_to_show,
+                    use_rth=use_rth,
+                    format_date=format_date,
+                    client_id=client_id,
+                    tz=tz,
+                    debug=debug,
+                )
+                if log_progress:
+                    print(f"{prefix}[ib] response {contract.symbol} rows={len(df)} elapsed={time.monotonic() - t0:.2f}s")
+            except RuntimeError as exc:
+                if "empty" in str(exc).lower():
+                    if log_progress:
+                        print(f"{prefix}[ib] empty {contract.symbol} {bar_size} {day_cursor.date()} -> caching empty")
+                    df = pd.DataFrame(columns=["date", "open", "high", "low", "close", "volume"])
+                    df["__empty_ok"] = []
+                    df.to_csv(cache_path, index=False)
+                    data.append(df)
+                    day_cursor += timedelta(days=1)
+                    continue
+                if what_to_show.upper() == "MIDPOINT":
+                    if log_progress:
+                        print(f"{prefix}[ib] retry {contract.symbol} {bar_size} {day_cursor.date()} with BID_ASK")
+                        print(f"{prefix}[ib] request {contract.symbol} {bar_size} {day_cursor.date()} what=BID_ASK")
+                    t0 = time.monotonic()
+                    df = fetch_ib_bars(
+                        contract=contract,
+                        end_date=day_fetch_end,
+                        duration="1 D",
+                        bar_size=bar_size,
+                        what_to_show="BID_ASK",
+                        use_rth=use_rth,
+                        format_date=format_date,
+                        client_id=client_id,
+                        tz=tz,
+                        debug=debug,
+                    )
+                    if log_progress:
+                        print(f"{prefix}[ib] response {contract.symbol} rows={len(df)} elapsed={time.monotonic() - t0:.2f}s")
+                else:
+                    raise
+            if "date" in df.columns:
+                df = df.drop_duplicates(subset=["date"]).sort_values("date")
+                df = _normalize_unix_date(df)
+            bar_count = _bar_count(df)
+            if min_bars > 1 and bar_count < min_bars and what_to_show.upper() == "MIDPOINT":
+                if log_progress:
+                    print(f"{prefix}[ib] sparse {bar_count} bars for MIDPOINT {contract.symbol} {bar_size} {day_cursor.date()} -> retry BID_ASK")
+                df_alt = fetch_ib_bars(
+                    contract=contract,
+                    end_date=day_fetch_end,
+                    duration="1 D",
+                    bar_size=bar_size,
+                    what_to_show="BID_ASK",
+                    use_rth=use_rth,
+                    format_date=format_date,
+                    client_id=client_id,
+                    tz=tz,
+                    debug=debug,
+                )
+                if "date" in df_alt.columns:
+                    df_alt = df_alt.drop_duplicates(subset=["date"]).sort_values("date")
+                    df_alt = _normalize_unix_date(df_alt)
+                if _bar_count(df_alt) > bar_count:
+                    df = df_alt
+                    bar_count = _bar_count(df)
+            if min_bars > 1 and bar_count < min_bars:
+                if log_progress:
+                    print(f"{prefix}[ib] sparse {bar_count} bars accepted for {contract.symbol} {bar_size} {day_cursor.date()}")
+                df = df.copy()
+                df["__sparse_ok"] = 1
+            if "date" in df.columns and df["date"].notna().any():
+                if "is_generated" not in df.columns:
+                    df = df.copy()
+                    df["is_generated"] = 0
+                df.to_csv(cache_path, index=False)
+            data.append(df)
+            day_cursor += timedelta(days=1)
+
+        if not data:
+            return pd.DataFrame()
+        df = pd.concat(data, ignore_index=True)
+        if "date" in df.columns:
+            df = df.drop_duplicates(subset=["date"]).sort_values("date")
+            df = _normalize_unix_date(df)
+            start_unix = int(start_date.timestamp())
+            end_unix = int(end_date.timestamp())
+            df = df[(df["date"] >= start_unix) & (df["date"] <= end_unix)]
+        return df
 
     max_seconds = 86400
     data = []
@@ -135,7 +351,7 @@ def fetch_ib_bars_range(
         duration = f"{max(1, int((chunk_end - cursor).total_seconds()))} S"
         chunk_idx += 1
         if log_progress:
-            print(f"[ib] chunk {chunk_idx}/{total_chunks} {contract.symbol} {bar_size} {cursor} -> {chunk_end}")
+            print(f"{prefix}[ib] chunk {chunk_idx}/{total_chunks} {contract.symbol} {bar_size} {cursor} -> {chunk_end}")
         data.append(
             fetch_ib_bars(
                 contract=contract,
@@ -159,8 +375,659 @@ def fetch_ib_bars_range(
     if "date" in df.columns:
         df = df.drop_duplicates(subset=["date"]).sort_values("date")
         df = _normalize_unix_date(df)
-    if cache_path and "date" in df.columns and df["date"].notna().any():
-        df.to_csv(cache_path, index=False)
+    return df
+
+
+def _bar_size_to_freq(bar_size: str) -> str:
+    parts = bar_size.strip().lower().split()
+    if not parts:
+        raise ValueError(f"Invalid bar_size: {bar_size}")
+    try:
+        qty = int(parts[0])
+    except ValueError as exc:
+        raise ValueError(f"Invalid bar_size: {bar_size}") from exc
+    unit = parts[1] if len(parts) > 1 else ""
+    if unit.startswith("hour"):
+        return f"{qty}h"
+    if unit.startswith("min"):
+        return f"{qty}min"
+    if unit.startswith("sec"):
+        return f"{qty}s"
+    if unit.startswith("day"):
+        return f"{qty}D"
+    raise ValueError(f"Unsupported bar_size for ticks: {bar_size}")
+
+
+def ticks_to_bars(
+    ticks: pd.DataFrame,
+    bar_size: str,
+    tz: str = "UTC",
+) -> pd.DataFrame:
+    if ticks.empty or "time" not in ticks.columns:
+        return pd.DataFrame()
+    freq = _bar_size_to_freq(bar_size)
+    df = ticks.copy()
+    df["time"] = pd.to_numeric(df["time"], errors="coerce")
+    df = df[df["time"].notna()]
+    if df.empty:
+        return pd.DataFrame()
+
+    dt = pd.to_datetime(df["time"].astype("int64"), unit="s", utc=True)
+    if tz and tz != "UTC":
+        dt = dt.dt.tz_convert(tz)
+    df["bar_time"] = dt.dt.floor(freq)
+    df = df.sort_values("time")
+    last = df.groupby("bar_time", as_index=False).tail(1)
+    bid = pd.to_numeric(last.get("bid"), errors="coerce")
+    ask = pd.to_numeric(last.get("ask"), errors="coerce")
+    mid = (bid + ask) / 2.0
+    bar_time = last["bar_time"]
+    if tz and tz != "UTC":
+        bar_time = bar_time.dt.tz_convert("UTC")
+    bar_ns = bar_time.to_numpy(dtype="int64")
+    date_series = pd.Series(bar_ns // 10**9, dtype="Int64")
+    max_date = pd.to_numeric(date_series, errors="coerce").max()
+    if pd.notna(max_date) and max_date < 10**9 and max_date > 10**6:
+        date_series = (date_series * 1000).astype("Int64")
+    out = pd.DataFrame(
+        {
+            "date": date_series,
+            "open": mid,
+            "high": ask,
+            "low": bid,
+            "close": mid,
+            "volume": 0,
+            "barCount": 1,
+            "average": mid,
+            "bid": bid,
+            "ask": ask,
+            "bid_size": pd.to_numeric(last.get("bid_size"), errors="coerce"),
+            "ask_size": pd.to_numeric(last.get("ask_size"), errors="coerce"),
+            "spread": ask - bid,
+        }
+    )
+    return out.dropna(subset=["date"])
+
+
+def fetch_ib_ticks_range(
+    contract: Contract,
+    start_date: datetime,
+    end_date: datetime,
+    bar_size: str,
+    what_to_show: str = "BID_ASK",
+    use_rth: int = 0,
+    client_id: int = 0,
+    cache_dir: Optional[str] = "ib_cache",
+    log_progress: bool = True,
+    log_prefix: Optional[str] = None,
+    tz: str = "UTC",
+    debug: bool = False,
+    max_ticks: int = 1000,
+    timeout_s: float = 30.0,
+    progress_bar: bool = False,
+) -> pd.DataFrame:
+    prefix = f"[{log_prefix}] " if log_prefix else ""
+    use_tqdm = bool(progress_bar and tqdm is not None)
+    def _inline_log(msg: str):
+        print(msg, end="\r", flush=True)
+    def _normalize_unix_date(frame: pd.DataFrame) -> pd.DataFrame:
+        if "time" not in frame.columns:
+            return frame
+        s_num = pd.to_numeric(frame["time"], errors="coerce")
+        if not s_num.notna().any():
+            return frame
+        max_val = s_num.max(skipna=True)
+        if pd.isna(max_val):
+            return frame
+        if max_val >= 10**12:
+            frame = frame.copy()
+            frame["time"] = (s_num / 1000).astype("Int64")
+            return frame
+        if max_val >= 10**9:
+            frame = frame.copy()
+            frame["time"] = s_num.astype("Int64")
+            return frame
+        if max_val >= 10**6:
+            frame = frame.copy()
+            frame["time"] = (s_num * 1000).astype("Int64")
+            return frame
+        return frame
+
+    def _day_floor(dt: datetime) -> datetime:
+        return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    def _fetch_day(day_start: datetime, day_end: datetime) -> pd.DataFrame:
+        cursor = day_start
+        chunks = []
+        last_time = None
+        bar = None
+        total_seconds = (day_end - day_start).total_seconds()
+        total_minutes = total_seconds / 60.0 if total_seconds > 0 else None
+        if use_tqdm:
+            bar = tqdm(
+                desc=f"{prefix}ticks {contract.symbol} {day_start.date()} (minutes covered)",
+                unit="min",
+                total=total_minutes if total_minutes and total_minutes > 0 else None,
+                bar_format="{l_bar}{bar:30}{r_bar} ETA={remaining}",
+                ncols=80,
+                dynamic_ncols=True,
+            )
+        last_cursor = cursor
+        while cursor < day_end:
+            df_chunk = None
+            for attempt in range(2):
+                rows = 0
+                try:
+                    if log_progress and bar is None:
+                        msg = f"{prefix}[ticks] request {contract.symbol} {bar_size} {cursor} -> {day_end} attempt {attempt + 1}"
+                        _inline_log(msg)
+                    t0 = time.monotonic()
+                    df_chunk = fetch_historical_ticks_dataframe(
+                        contract=contract,
+                        start_datetime=cursor,
+                        end_datetime=day_end,
+                        what_to_show=what_to_show,
+                        use_rth=use_rth,
+                        max_ticks=max_ticks,
+                        client_id=client_id + (attempt * 1000),
+                        tz=tz,
+                        debug=debug,
+                        timeout_s=timeout_s,
+                    )
+                    if log_progress and bar is None:
+                        t1 = time.monotonic()
+                        rows = 0 if df_chunk is None else len(df_chunk)
+                        msg = f"{prefix}[ticks] response {contract.symbol} rows={rows} elapsed={t1 - t0:.2f}s"
+                        _inline_log(msg)
+                    if bar is not None:
+                        bar.set_postfix_str(f"cursor={cursor} rows={rows}")
+                    break
+                except TimeoutError:
+                    if log_progress and bar is None:
+                        msg = f"{prefix}[ib] tick timeout {contract.symbol} {bar_size} {day_start.date()} attempt {attempt + 1}"
+                        _inline_log(msg)
+                    df_chunk = None
+            if df_chunk is None:
+                break
+            if df_chunk.empty:
+                break
+            df_chunk = _normalize_unix_date(df_chunk)
+            chunks.append(df_chunk)
+            max_time = pd.to_numeric(df_chunk["time"], errors="coerce").max()
+            if pd.isna(max_time):
+                break
+            if last_time is not None and max_time <= last_time:
+                break
+            last_time = max_time
+            new_cursor = datetime.fromtimestamp(int(max_time) + 1, tz=timezone.utc)
+            if new_cursor > day_end:
+                new_cursor = day_end
+            if bar is not None:
+                advance = max(0.0, (new_cursor - last_cursor).total_seconds() / 60.0)
+                if advance > 0:
+                    bar.update(advance)
+                    bar.set_postfix_str(f"cursor={new_cursor} rows={rows}")
+            last_cursor = new_cursor
+            cursor = new_cursor
+            if cursor >= day_end:
+                break
+        if bar is not None:
+            bar.close()
+        if not chunks:
+            return pd.DataFrame()
+        df_all = pd.concat(chunks, ignore_index=True)
+        if "time" in df_all.columns:
+            df_all = df_all.drop_duplicates(subset=["time", "bid", "ask"]).sort_values("time")
+            start_unix = int(day_start.timestamp())
+            end_unix = int(day_end.timestamp())
+            df_all = df_all[(df_all["time"] >= start_unix) & (df_all["time"] < end_unix)]
+        return df_all
+
+    data = []
+    if cache_dir:
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    key = f"{contract.symbol}|{contract.secType}|{contract.exchange}|{contract.currency}|{getattr(contract,'lastTradeDateOrContractMonth','')}"
+    key += f"|{bar_size}|{what_to_show}|{use_rth}|{tz}"
+    digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+    day_cursor = _day_floor(start_date)
+    day_end = _day_floor(end_date) + timedelta(days=1)
+    while day_cursor < day_end:
+        day_key = day_cursor.strftime("%Y%m%d")
+        cache_path = Path(cache_dir) / f"ticks_{digest}_{day_key}.csv" if cache_dir else None
+        cached = None
+        if cache_path and cache_path.exists():
+            cached = pd.read_csv(cache_path)
+            cached = _normalize_unix_date(cached)
+            if "time" in cached.columns and cached["time"].notna().any():
+                if log_progress:
+                    min_unix = int(pd.to_numeric(cached["time"], errors="coerce").min())
+                    max_unix = int(pd.to_numeric(cached["time"], errors="coerce").max())
+                    print(f"{prefix}[cache] hit {contract.symbol} ticks {bar_size} {day_cursor.date()} rows={len(cached)} range={min_unix}->{max_unix}")
+                data.append(cached)
+                day_cursor += timedelta(days=1)
+                continue
+            if log_progress:
+                rows = len(cached)
+                print(f"{prefix}[cache] invalid {contract.symbol} ticks {bar_size} {day_cursor.date()} rows={rows}")
+
+        if log_progress and not use_tqdm:
+            print(f"{prefix}[cache] miss {contract.symbol} ticks {bar_size} {day_cursor.date()} -> {cache_path} -> querying IB")
+            if progress_bar and tqdm is None:
+                print(f"{prefix}[ticks] tqdm not available; install to enable progress bars")
+        day_fetch_end = day_cursor + timedelta(days=1)
+        df_day = _fetch_day(day_cursor, day_fetch_end)
+        if log_progress and not use_tqdm:
+            print(f"{prefix}[ticks] day complete {contract.symbol} {day_cursor.date()} rows={len(df_day)}")
+        if cache_path and "time" in df_day.columns and df_day["time"].notna().any():
+            if "is_generated" not in df_day.columns:
+                df_day = df_day.copy()
+                df_day["is_generated"] = 0
+            df_day.to_csv(cache_path, index=False)
+        data.append(df_day)
+        day_cursor += timedelta(days=1)
+
+    if not data:
+        return pd.DataFrame()
+    df = pd.concat(data, ignore_index=True)
+    if "time" in df.columns:
+        df = df.drop_duplicates(subset=["time", "bid", "ask"]).sort_values("time")
+        start_unix = int(start_date.timestamp())
+        end_unix = int(end_date.timestamp())
+        df = df[(df["time"] >= start_unix) & (df["time"] <= end_unix)]
+    return ticks_to_bars(df, bar_size=bar_size, tz=tz)
+
+
+def _parse_rth_hours(rth_hours) -> Optional[tuple]:
+    if not rth_hours:
+        return None
+    if isinstance(rth_hours, (list, tuple)) and len(rth_hours) == 2:
+        start_str, end_str = rth_hours
+        start_time = datetime.strptime(start_str, "%H:%M").time()
+        end_time = datetime.strptime(end_str, "%H:%M").time()
+        return (start_time, end_time)
+    raise ValueError(f"Invalid rth_hours: {rth_hours}")
+
+
+def _build_day_grid(
+    day_start: datetime,
+    bar_size: str,
+    tz: str,
+    use_rth: int,
+    rth_hours,
+    rth_tz: Optional[str],
+) -> pd.DatetimeIndex:
+    freq = _bar_size_to_freq(bar_size)
+    tz_name = rth_tz or tz or "UTC"
+    tzinfo = dateutil_tz.gettz(tz_name)
+    if day_start.tzinfo is None:
+        day_start = day_start.replace(tzinfo=timezone.utc)
+    local_start = day_start.astimezone(tzinfo)
+    local_end = local_start + timedelta(days=1)
+    end = local_end - pd.Timedelta(seconds=1)
+    grid_local = pd.date_range(start=local_start, end=end, freq=freq)
+    if use_rth and rth_hours and local_start.weekday() < 5:
+        start_time, end_time = _parse_rth_hours(rth_hours)
+        mask = (grid_local.time >= start_time) & (grid_local.time < end_time)
+        grid_local = grid_local[mask]
+    return grid_local.tz_convert("UTC")
+
+
+def _synthesize_day_bars(
+    day_start: datetime,
+    bar_size: str,
+    tz: str,
+    use_rth: int,
+    rth_hours,
+    rth_tz: Optional[str],
+    trades: pd.DataFrame,
+    bidask: pd.DataFrame,
+    underlying: Optional[pd.DataFrame],
+    price_fill: Optional[str],
+    spread_fill: Optional[str],
+) -> pd.DataFrame:
+    grid_utc = _build_day_grid(day_start, bar_size, tz, use_rth, rth_hours, rth_tz)
+    if grid_utc.empty:
+        return pd.DataFrame()
+    grid_ns = grid_utc.to_numpy(dtype="int64")
+    date_series = pd.Series(grid_ns // 10**9, dtype="Int64")
+    max_date = pd.to_numeric(date_series, errors="coerce").max()
+    if pd.notna(max_date) and max_date < 10**9 and max_date > 10**6:
+        date_series = (date_series * 1000).astype("Int64")
+    bars = pd.DataFrame({"date": date_series})
+
+    if not trades.empty and "date" in trades.columns:
+        trade_cols = [c for c in ("date", "open", "high", "low", "close", "volume") if c in trades.columns]
+        trade_df = trades[trade_cols].rename(
+            columns={
+                "open": "trade_open",
+                "high": "trade_high",
+                "low": "trade_low",
+                "close": "trade_close",
+                "volume": "trade_volume",
+            }
+        )
+        bars = bars.merge(trade_df, on="date", how="left")
+    else:
+        bars["trade_open"] = pd.NA
+        bars["trade_high"] = pd.NA
+        bars["trade_low"] = pd.NA
+        bars["trade_close"] = pd.NA
+        bars["trade_volume"] = pd.NA
+
+    if not bidask.empty and "date" in bidask.columns:
+        bid_cols = [c for c in ("date", "bid", "ask", "close") if c in bidask.columns]
+        bid_df = bidask[bid_cols].rename(columns={"close": "bidask_mid"})
+        bars = bars.merge(bid_df, on="date", how="left")
+    else:
+        bars["bid"] = pd.NA
+        bars["ask"] = pd.NA
+        bars["bidask_mid"] = pd.NA
+
+    if underlying is not None and not underlying.empty and "date" in underlying.columns:
+        under_cols = [c for c in ("date", "close") if c in underlying.columns]
+        under_df = underlying[under_cols].rename(columns={"close": "under_close"})
+        bars = bars.merge(under_df, on="date", how="left")
+    else:
+        bars["under_close"] = pd.NA
+
+    trade_open = pd.to_numeric(bars["trade_open"], errors="coerce")
+    trade_high = pd.to_numeric(bars["trade_high"], errors="coerce")
+    trade_low = pd.to_numeric(bars["trade_low"], errors="coerce")
+    trade_close = pd.to_numeric(bars["trade_close"], errors="coerce")
+    bid = pd.to_numeric(bars["bid"], errors="coerce")
+    ask = pd.to_numeric(bars["ask"], errors="coerce")
+    bidask_mid = pd.to_numeric(bars["bidask_mid"], errors="coerce")
+    under_close = pd.to_numeric(bars["under_close"], errors="coerce")
+    raw_mask = trade_close.notna()
+
+    if bidask_mid.isna().all() and bid.notna().any() and ask.notna().any():
+        bidask_mid = (bid + ask) / 2.0
+
+    base_price = trade_close.combine_first(bidask_mid).combine_first(under_close)
+    if price_fill == "ffill":
+        base_price = base_price.ffill()
+    elif price_fill == "ffill_bfill":
+        base_price = base_price.ffill().bfill()
+
+    spread = ask - bid
+    if spread_fill == "ffill":
+        spread = spread.ffill()
+    elif spread_fill == "ffill_bfill":
+        spread = spread.ffill().bfill()
+    median_spread = spread.median(skipna=True)
+    if pd.notna(median_spread):
+        spread = spread.fillna(median_spread)
+    spread = spread.fillna(0.0)
+
+    bid = bid.fillna(base_price - spread / 2.0)
+    ask = ask.fillna(base_price + spread / 2.0)
+    mid = base_price
+    if mid.isna().any():
+        mid = mid.fillna((bid + ask) / 2.0)
+
+    bars["open"] = trade_open.where(trade_close.notna(), mid)
+    bars["high"] = trade_high.where(trade_close.notna(), ask)
+    bars["low"] = trade_low.where(trade_close.notna(), bid)
+    bars["close"] = trade_close.where(trade_close.notna(), mid)
+    bars["volume"] = pd.to_numeric(bars.get("trade_volume"), errors="coerce").fillna(0.0)
+    bars["barCount"] = 1
+    bars["average"] = bars["close"]
+    bars["bid"] = bid
+    bars["ask"] = ask
+    bars["spread"] = spread
+    bars["is_generated"] = (~raw_mask).astype("Int64")
+
+    return bars[["date", "open", "high", "low", "close", "volume", "barCount", "average", "bid", "ask", "spread", "is_generated"]]
+
+
+def fetch_ib_synthetic_bars_range(
+    contract: Contract,
+    start_date: datetime,
+    end_date: datetime,
+    bar_size: str,
+    duration_unit: str,
+    trade_what_to_show: str = "TRADES",
+    bidask_what_to_show: str = "BID_ASK",
+    use_ticks: bool = True,
+    use_rth: int = 0,
+    client_id: int = 0,
+    cache_dir: Optional[str] = "ib_cache",
+    log_progress: bool = True,
+    tz: str = "UTC",
+    debug: bool = False,
+    max_ticks: int = 1000,
+    underlying_spec: Optional[dict] = None,
+    rth_hours=None,
+    rth_tz: Optional[str] = None,
+    price_fill: Optional[str] = "ffill",
+    spread_fill: Optional[str] = "ffill",
+    tick_timeout_s: float = 30.0,
+    tick_progress_bar: bool = False,
+    progress_bar: bool = False,
+) -> pd.DataFrame:
+    def _day_floor(dt: datetime) -> datetime:
+        return dt.replace(hour=0, minute=0, second=0, microsecond=0)
+
+    if cache_dir:
+        Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    underlying_key = ""
+    if underlying_spec:
+        underlying_key = f"|under:{underlying_spec.get('symbol')}|{underlying_spec.get('secType')}|{underlying_spec.get('exchange')}|{underlying_spec.get('currency')}|{underlying_spec.get('contract_month')}"
+    key = f"{contract.symbol}|{contract.secType}|{contract.exchange}|{contract.currency}|{getattr(contract,'lastTradeDateOrContractMonth','')}"
+    key += f"|{bar_size}|{duration_unit}|{trade_what_to_show}|{bidask_what_to_show}|{use_ticks}|{use_rth}|{tz}|{rth_hours}|{rth_tz}|{price_fill}|{spread_fill}{underlying_key}"
+    digest = hashlib.md5(key.encode("utf-8")).hexdigest()
+    base_prefix = f"synth:{contract.symbol}"
+
+    data = []
+    use_tqdm = bool(progress_bar and tqdm is not None)
+    day_bar = None
+    if use_tqdm:
+        total_days = int((_day_floor(end_date) - _day_floor(start_date)).days) + 1
+        day_bar = tqdm(
+            desc=f"synth {contract.symbol} (days completed)",
+            total=total_days,
+            unit="day",
+            bar_format="{l_bar}{bar:30}{r_bar} ETA={remaining}",
+            ncols=80,
+            dynamic_ncols=True,
+        )
+    day_cursor = _day_floor(start_date)
+    day_end = _day_floor(end_date) + timedelta(days=1)
+    while day_cursor < day_end:
+        day_key = day_cursor.strftime("%Y%m%d")
+        cache_path = Path(cache_dir) / f"synthetic_{digest}_{day_key}.csv" if cache_dir else None
+        if cache_path and cache_path.exists():
+            cached = pd.read_csv(cache_path)
+            if "date" in cached.columns and cached["date"].notna().any():
+                if log_progress and not use_tqdm:
+                    min_unix = int(pd.to_numeric(cached["date"], errors="coerce").min())
+                    max_unix = int(pd.to_numeric(cached["date"], errors="coerce").max())
+                    print(f"[{base_prefix}] cache hit {bar_size} {day_cursor.date()} rows={len(cached)} range={min_unix}->{max_unix}")
+                data.append(cached)
+                day_cursor += timedelta(days=1)
+                if day_bar is not None:
+                    day_bar.update(1)
+                continue
+            if log_progress and not use_tqdm:
+                rows = len(cached)
+                print(f"[{base_prefix}] cache invalid {bar_size} {day_cursor.date()} rows={rows}")
+
+        step_bar = None
+        if use_tqdm:
+            step_total = 2 + (1 if use_ticks else 1) + (1 if underlying_spec else 0) + 1
+            step_bar = tqdm(
+                desc=f"{base_prefix} {day_cursor.date()} (steps completed)",
+                total=step_total,
+                unit="step",
+                leave=False,
+                bar_format="{l_bar}{bar:30}{r_bar} ETA={remaining}",
+                ncols=80,
+                dynamic_ncols=True,
+            )
+        if log_progress and not use_tqdm:
+            msg = f"[{base_prefix}] day start {bar_size} {day_cursor.date()}"
+            print(msg)
+            msg = f"[{base_prefix}] cache miss {bar_size} {day_cursor.date()} -> {cache_path} -> querying IB"
+            print(msg)
+
+        day_fetch_end = day_cursor + timedelta(days=1)
+        t0 = time.monotonic()
+        trades = fetch_ib_bars_range(
+            contract=contract,
+            start_date=day_cursor,
+            end_date=day_fetch_end,
+            bar_size=bar_size,
+            duration_unit=duration_unit,
+            what_to_show=trade_what_to_show,
+            use_rth=use_rth,
+            format_date=1,
+            client_id=client_id,
+            cache_dir=cache_dir,
+            log_progress=(log_progress and not use_tqdm),
+            log_prefix=f"{base_prefix}/trades",
+            tz=tz,
+            debug=debug,
+        )
+        if log_progress and not use_tqdm:
+            msg = f"[{base_prefix}] trades rows={len(trades)} elapsed={time.monotonic() - t0:.2f}s"
+            print(msg)
+        if step_bar is not None:
+            step_bar.set_postfix_str(f"step 1/{step_total} trades")
+            step_bar.refresh()
+        if step_bar is not None:
+            step_bar.update(1)
+
+        if use_ticks:
+            if step_bar is not None:
+                step_bar.set_postfix_str(f"step 2/{step_total} ticks")
+                step_bar.refresh()
+            t0 = time.monotonic()
+            bidask = fetch_ib_ticks_range(
+                contract=contract,
+                start_date=day_cursor,
+                end_date=day_fetch_end,
+                bar_size=bar_size,
+                what_to_show=bidask_what_to_show,
+                use_rth=use_rth,
+                client_id=client_id,
+                cache_dir=cache_dir,
+                log_progress=(log_progress and not use_tqdm),
+                log_prefix=f"{base_prefix}/ticks",
+                tz=tz,
+                debug=debug,
+                max_ticks=max_ticks,
+                timeout_s=tick_timeout_s,
+                progress_bar=tick_progress_bar,
+            )
+            if log_progress and not use_tqdm:
+                msg = f"[{base_prefix}] ticks rows={len(bidask)} elapsed={time.monotonic() - t0:.2f}s"
+                print(msg)
+            if step_bar is not None:
+                step_bar.update(1)
+        else:
+            if step_bar is not None:
+                step_bar.set_postfix_str(f"step 2/{step_total} bidask")
+                step_bar.refresh()
+            t0 = time.monotonic()
+            bidask = fetch_ib_bars_range(
+                contract=contract,
+                start_date=day_cursor,
+                end_date=day_fetch_end,
+                bar_size=bar_size,
+                duration_unit=duration_unit,
+                what_to_show=bidask_what_to_show,
+                use_rth=use_rth,
+                format_date=1,
+                client_id=client_id,
+                cache_dir=cache_dir,
+                log_progress=(log_progress and not use_tqdm),
+                log_prefix=f"{base_prefix}/bidask",
+                tz=tz,
+                debug=debug,
+            )
+            if log_progress and not use_tqdm:
+                msg = f"[{base_prefix}] bidask rows={len(bidask)} elapsed={time.monotonic() - t0:.2f}s"
+                print(msg)
+            if step_bar is not None:
+                step_bar.update(1)
+
+        underlying = None
+        if underlying_spec:
+            t0 = time.monotonic()
+            c_under = Contract()
+            c_under.symbol = underlying_spec["symbol"]
+            c_under.secType = underlying_spec.get("secType", "IND")
+            c_under.exchange = underlying_spec.get("exchange", "CBOE")
+            c_under.currency = underlying_spec.get("currency", "USD")
+            if "contract_month" in underlying_spec:
+                c_under.lastTradeDateOrContractMonth = underlying_spec["contract_month"]
+            underlying = fetch_ib_bars_range(
+                contract=c_under,
+                start_date=day_cursor,
+                end_date=day_fetch_end,
+                bar_size=bar_size,
+                duration_unit=duration_unit,
+                what_to_show=underlying_spec.get("what_to_show", "TRADES"),
+                use_rth=underlying_spec.get("use_rth", use_rth),
+                format_date=1,
+                client_id=client_id + 50,
+                cache_dir=cache_dir,
+                log_progress=(log_progress and not use_tqdm),
+                log_prefix=f"{base_prefix}/under",
+                tz=tz,
+                debug=debug,
+            )
+            if log_progress and not use_tqdm:
+                msg = f"[{base_prefix}] underlying rows={len(underlying)} elapsed={time.monotonic() - t0:.2f}s"
+                print(msg)
+            if step_bar is not None:
+                step_bar.set_postfix_str(f"step 3/{step_total} underlying")
+                step_bar.refresh()
+            if step_bar is not None:
+                step_bar.update(1)
+
+        t0 = time.monotonic()
+        synth = _synthesize_day_bars(
+            day_start=day_cursor,
+            bar_size=bar_size,
+            tz=tz,
+            use_rth=use_rth,
+            rth_hours=rth_hours,
+            rth_tz=rth_tz,
+            trades=trades,
+            bidask=bidask,
+            underlying=underlying,
+            price_fill=price_fill,
+            spread_fill=spread_fill,
+        )
+        if log_progress and not use_tqdm:
+            gen_count = int(pd.to_numeric(synth.get("is_generated"), errors="coerce").fillna(0).sum()) if not synth.empty else 0
+            msg = f"[{base_prefix}] synth rows={len(synth)} generated={gen_count} elapsed={time.monotonic() - t0:.2f}s"
+            print(msg)
+        if step_bar is not None:
+            step_bar.set_postfix_str(f"step {step_total}/{step_total} synth")
+            step_bar.refresh()
+        if step_bar is not None:
+            step_bar.update(1)
+            step_bar.clear()
+            step_bar.close()
+        if cache_path is not None and "date" in synth.columns and synth["date"].notna().any():
+            synth.to_csv(cache_path, index=False)
+        data.append(synth)
+        if day_bar is not None:
+            day_bar.update(1)
+        day_cursor += timedelta(days=1)
+    if day_bar is not None:
+        day_bar.close()
+
+    if not data:
+        return pd.DataFrame()
+    df = pd.concat(data, ignore_index=True)
+    if "date" in df.columns:
+        df = df.drop_duplicates(subset=["date"]).sort_values("date")
+        start_unix = int(start_date.timestamp())
+        end_unix = int(end_date.timestamp())
+        df = df[(df["date"] >= start_unix) & (df["date"] <= end_unix)]
     return df
 
 
@@ -240,7 +1107,33 @@ def fetch_ib_bars(
     tz: str = "UTC",
     debug: bool = False,
 ) -> pd.DataFrame:
-    end_str = end_date.strftime("%Y%m%d-%H:%M:%S")
+    def _normalize_bar_size(bs: str) -> str:
+        s = bs.strip().lower()
+        if s == "30 minutes":
+            return "30 mins"
+        if s == "15 minutes":
+            return "15 mins"
+        if s == "10 minutes":
+            return "10 mins"
+        if s == "5 minutes":
+            return "5 mins"
+        if s == "1 minute":
+            return "1 min"
+        if s == "2 minutes":
+            return "2 mins"
+        if s == "3 minutes":
+            return "3 mins"
+        if s == "4 minutes":
+            return "4 mins"
+        if s == "20 minutes":
+            return "20 mins"
+        return bs
+
+    bar_size = _normalize_bar_size(bar_size)
+    if getattr(contract, "secType", "").upper() == "CONTFUT":
+        end_str = ""
+    else:
+        end_str = end_date.strftime("%Y%m%d-%H:%M:%S")
     try:
         bars = fetch_historical_dataframe(
             contract=contract,
@@ -484,6 +1377,7 @@ def plot_multi_axis(
     title: str,
     filename: str,
     x_label: str = "Date (UTC)",
+    use_date_xaxis: bool = True,
 ) -> None:
     fig, ax1 = plt.subplots(figsize=(12, 6))
     axes = [ax1]
@@ -513,8 +1407,9 @@ def plot_multi_axis(
 
     axes[0].set_title(title)
     axes[0].set_xlabel(x_label)
-    axes[0].xaxis.set_major_locator(mdates.AutoDateLocator())
-    axes[0].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
+    if use_date_xaxis:
+        axes[0].xaxis.set_major_locator(mdates.AutoDateLocator())
+        axes[0].xaxis.set_major_formatter(mdates.DateFormatter("%Y-%m-%d"))
 
     handles = []
     labels = []
@@ -557,22 +1452,64 @@ def build_ticker_chart(
         c.currency = spec.get("currency", "USD")
         if "contract_month" in spec:
             c.lastTradeDateOrContractMonth = spec["contract_month"]
-
-        df = fetch_ib_bars_range(
-            contract=c,
-            start_date=start_date,
-            end_date=end_date,
-            bar_size=bar_size,
-            duration_unit=duration_unit,
-            what_to_show=spec.get("what_to_show", "TRADES"),
-            use_rth=spec.get("use_rth", 0),
-            format_date=spec.get("format_date", 1),
-            client_id=client_id_start + idx,
-            cache_dir=spec.get("cache_dir", "ib_cache"),
-            log_progress=spec.get("log_progress", True),
-            tz=spec.get("tz", "UTC"),
-            debug=spec.get("debug", False),
-        )
+        if spec.get("use_synthetic"):
+            df = fetch_ib_synthetic_bars_range(
+                contract=c,
+                start_date=start_date,
+                end_date=end_date,
+                bar_size=bar_size,
+                duration_unit=duration_unit,
+                trade_what_to_show=spec.get("synthetic_trade_what_to_show", "TRADES"),
+                bidask_what_to_show=spec.get("synthetic_bidask_what_to_show", "BID_ASK"),
+                use_ticks=spec.get("synthetic_use_ticks", True),
+                use_rth=spec.get("use_rth", 0),
+                client_id=client_id_start + idx,
+                cache_dir=spec.get("cache_dir", "ib_cache"),
+                log_progress=spec.get("log_progress", True),
+                tz=spec.get("tz", "UTC"),
+                debug=spec.get("debug", False),
+                max_ticks=spec.get("tick_max_ticks", 1000),
+                tick_timeout_s=spec.get("tick_timeout_s", 30.0),
+                tick_progress_bar=spec.get("synthetic_progress_bar", False),
+                progress_bar=spec.get("synthetic_progress_bar", False),
+                underlying_spec=spec.get("synthetic_underlying_spec"),
+                rth_hours=spec.get("synthetic_rth_hours"),
+                rth_tz=spec.get("synthetic_rth_tz"),
+                price_fill=spec.get("synthetic_price_fill", "ffill"),
+                spread_fill=spec.get("synthetic_spread_fill", "ffill"),
+            )
+        elif spec.get("use_ticks"):
+            df = fetch_ib_ticks_range(
+                contract=c,
+                start_date=start_date,
+                end_date=end_date,
+                bar_size=bar_size,
+                what_to_show=spec.get("tick_what_to_show", spec.get("what_to_show", "BID_ASK")),
+                use_rth=spec.get("use_rth", 0),
+                client_id=client_id_start + idx,
+                cache_dir=spec.get("cache_dir", "ib_cache"),
+                log_progress=spec.get("log_progress", True),
+                tz=spec.get("tz", "UTC"),
+                debug=spec.get("debug", False),
+                max_ticks=spec.get("tick_max_ticks", 1000),
+                tick_timeout_s=spec.get("tick_timeout_s", 30.0),
+            )
+        else:
+            df = fetch_ib_bars_range(
+                contract=c,
+                start_date=start_date,
+                end_date=end_date,
+                bar_size=bar_size,
+                duration_unit=duration_unit,
+                what_to_show=spec.get("what_to_show", "TRADES"),
+                use_rth=spec.get("use_rth", 0),
+                format_date=spec.get("format_date", 1),
+                client_id=client_id_start + idx,
+                cache_dir=spec.get("cache_dir", "ib_cache"),
+                log_progress=spec.get("log_progress", True),
+                tz=spec.get("tz", "UTC"),
+                debug=spec.get("debug", False),
+            )
         df = ensure_unix_column(df, "date", "date_unix")
         if idx == 0:
             mid_col = spec.get("mid_col", "mid_hl")
@@ -711,22 +1648,63 @@ def build_ticker_data(
         c.currency = spec.get("currency", "USD")
         if "contract_month" in spec:
             c.lastTradeDateOrContractMonth = spec["contract_month"]
-
-        df = fetch_ib_bars_range(
-            contract=c,
-            start_date=start_date,
-            end_date=end_date,
-            bar_size=bar_size,
-            duration_unit=duration_unit,
-            what_to_show=spec.get("what_to_show", "TRADES"),
-            use_rth=spec.get("use_rth", 0),
-            format_date=spec.get("format_date", 1),
-            client_id=client_id_start + idx,
-            cache_dir=spec.get("cache_dir", "ib_cache"),
-            log_progress=spec.get("log_progress", True),
-            tz=spec.get("tz", "UTC"),
-            debug=spec.get("debug", False),
-        )
+        if spec.get("use_synthetic"):
+            df = fetch_ib_synthetic_bars_range(
+                contract=c,
+                start_date=start_date,
+                end_date=end_date,
+                bar_size=bar_size,
+                duration_unit=duration_unit,
+                trade_what_to_show=spec.get("synthetic_trade_what_to_show", "TRADES"),
+                bidask_what_to_show=spec.get("synthetic_bidask_what_to_show", "BID_ASK"),
+                use_ticks=spec.get("synthetic_use_ticks", True),
+                use_rth=spec.get("use_rth", 0),
+                client_id=client_id_start + idx,
+                cache_dir=spec.get("cache_dir", "ib_cache"),
+                log_progress=spec.get("log_progress", True),
+                tz=spec.get("tz", "UTC"),
+                debug=spec.get("debug", False),
+                max_ticks=spec.get("tick_max_ticks", 1000),
+                tick_timeout_s=spec.get("tick_timeout_s", 30.0),
+                tick_progress_bar=spec.get("synthetic_progress_bar", False),
+                progress_bar=spec.get("synthetic_progress_bar", False),
+                underlying_spec=spec.get("synthetic_underlying_spec"),
+                rth_hours=spec.get("synthetic_rth_hours"),
+                rth_tz=spec.get("synthetic_rth_tz"),
+                price_fill=spec.get("synthetic_price_fill", "ffill"),
+                spread_fill=spec.get("synthetic_spread_fill", "ffill"),
+            )
+        elif spec.get("use_ticks"):
+            df = fetch_ib_ticks_range(
+                contract=c,
+                start_date=start_date,
+                end_date=end_date,
+                bar_size=bar_size,
+                what_to_show=spec.get("tick_what_to_show", spec.get("what_to_show", "BID_ASK")),
+                use_rth=spec.get("use_rth", 0),
+                client_id=client_id_start + idx,
+                cache_dir=spec.get("cache_dir", "ib_cache"),
+                log_progress=spec.get("log_progress", True),
+                tz=spec.get("tz", "UTC"),
+                debug=spec.get("debug", False),
+                max_ticks=spec.get("tick_max_ticks", 1000),
+            )
+        else:
+            df = fetch_ib_bars_range(
+                contract=c,
+                start_date=start_date,
+                end_date=end_date,
+                bar_size=bar_size,
+                duration_unit=duration_unit,
+                what_to_show=spec.get("what_to_show", "TRADES"),
+                use_rth=spec.get("use_rth", 0),
+                format_date=spec.get("format_date", 1),
+                client_id=client_id_start + idx,
+                cache_dir=spec.get("cache_dir", "ib_cache"),
+                log_progress=spec.get("log_progress", True),
+                tz=spec.get("tz", "UTC"),
+                debug=spec.get("debug", False),
+            )
         df = ensure_unix_column(df, "date", "date_unix")
         if idx == 0:
             mid_col = spec.get("mid_col", "mid_hl")

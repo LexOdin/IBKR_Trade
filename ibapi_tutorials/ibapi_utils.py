@@ -99,6 +99,257 @@ def bars_to_dataframe(bars: Iterable[Any], tz: str = "UTC", date_format: str = "
     return df
 
 
+_ib_session = None
+_ib_session_lock = threading.Lock()
+
+
+class _IbSession(EWrapper, EClient):
+    def __init__(self):
+        EClient.__init__(self, self)
+        self._ready = threading.Event()
+        self._host = None
+        self._port = None
+        self._client_id = None
+        self._thread = None
+        self._next_req_id = None
+        self._req_lock = threading.Lock()
+        self._state_lock = threading.Lock()
+        self._req_state = {}
+
+    def connect_and_start(self, host: str, port: int, client_id: int, timeout_s: float):
+        if self.isConnected():
+            if self._host == host and self._port == port:
+                return
+            self.disconnect()
+        self._ready.clear()
+        self._req_state = {}
+        self._next_req_id = None
+        self._host = host
+        self._port = port
+        self._client_id = client_id
+        self.connect(host, port, client_id)
+        self._thread = threading.Thread(target=self.run, daemon=True)
+        self._thread.start()
+        if not self._ready.wait(timeout_s):
+            self.disconnect()
+            raise TimeoutError("Timed out waiting for nextValidId")
+
+    def nextValidId(self, orderId):
+        if self._next_req_id is None:
+            self._next_req_id = orderId
+        self._ready.set()
+
+    def _new_state(self, kind: str):
+        with self._state_lock:
+            if self._next_req_id is None:
+                raise RuntimeError("IB session is not ready.")
+            req_id = self._next_req_id
+            self._next_req_id += 1
+            state = {
+                "kind": kind,
+                "event": threading.Event(),
+                "data": [],
+                "errors": [],
+                "error": None,
+            }
+            self._req_state[req_id] = state
+            return req_id, state
+
+    def _get_state(self, req_id):
+        with self._state_lock:
+            return self._req_state.get(req_id)
+
+    def _finish_state(self, req_id):
+        state = self._get_state(req_id)
+        if state:
+            state["event"].set()
+
+    def _pop_state(self, req_id):
+        with self._state_lock:
+            return self._req_state.pop(req_id, None)
+
+    def error(self, reqId, errorTime, errorCode, errorMsg, advancedOrderRejectJson=""):
+        state = self._get_state(reqId)
+        if state is None:
+            return
+        state["errors"].append((reqId, errorCode, errorMsg))
+        if errorCode in (2104, 2106, 2158):
+            return
+        if errorCode == 162:
+            state["event"].set()
+            return
+        state["error"] = RuntimeError(f"IB error {errorCode}: {errorMsg}")
+        state["event"].set()
+
+    def historicalData(self, reqId, bar):
+        state = self._get_state(reqId)
+        if state and state["kind"] == "hist_data":
+            state["data"].append(bar)
+
+    def historicalDataEnd(self, reqId, start, end):
+        self._finish_state(reqId)
+
+    def historicalTicks(self, reqId, ticks, done):
+        state = self._get_state(reqId)
+        if state and state["kind"] == "hist_ticks":
+            for tick in ticks:
+                state["data"].append(
+                    {
+                        "time": tick.time,
+                        "price": tick.price,
+                        "size": tick.size,
+                    }
+                )
+            if done:
+                self._finish_state(reqId)
+
+    def historicalTicksBidAsk(self, reqId, ticks, done):
+        state = self._get_state(reqId)
+        if state and state["kind"] == "hist_ticks":
+            for tick in ticks:
+                mask_val = getattr(tick, "mask", None)
+                state["data"].append(
+                    {
+                        "time": tick.time,
+                        "bid": tick.priceBid,
+                        "ask": tick.priceAsk,
+                        "bid_size": tick.sizeBid,
+                        "ask_size": tick.sizeAsk,
+                        "mask": mask_val,
+                    }
+                )
+            if done:
+                self._finish_state(reqId)
+
+    def historicalTicksLast(self, reqId, ticks, done):
+        state = self._get_state(reqId)
+        if state and state["kind"] == "hist_ticks":
+            for tick in ticks:
+                state["data"].append(
+                    {
+                        "time": tick.time,
+                        "price": tick.price,
+                        "size": tick.size,
+                        "exchange": tick.exchange,
+                        "special_conditions": tick.specialConditions,
+                    }
+                )
+            if done:
+                self._finish_state(reqId)
+
+    def contractDetails(self, reqId, contractDetails):
+        state = self._get_state(reqId)
+        if state and state["kind"] == "contract_details":
+            state["data"].append(contractDetails)
+
+    def contractDetailsEnd(self, reqId):
+        self._finish_state(reqId)
+
+    def symbolSamples(self, reqId, contractDescriptions):
+        state = self._get_state(reqId)
+        if state and state["kind"] == "matching_symbols":
+            state["data"].extend(contractDescriptions)
+            self._finish_state(reqId)
+
+    def request_hist_data(
+        self,
+        contract,
+        end_datetime: str,
+        duration: str,
+        bar_size: str,
+        what_to_show: str,
+        use_rth: int,
+        format_date: int,
+        keep_up_to_date: bool,
+        timeout_s: float,
+    ):
+        with self._req_lock:
+            req_id, state = self._new_state("hist_data")
+            self.reqHistoricalData(
+                req_id,
+                contract,
+                end_datetime,
+                duration,
+                bar_size,
+                what_to_show,
+                use_rth,
+                format_date,
+                keep_up_to_date,
+                [],
+            )
+            if not state["event"].wait(timeout_s):
+                self.cancelHistoricalData(req_id)
+                self.disconnect()
+                self._pop_state(req_id)
+                raise TimeoutError("Timed out waiting for historical data")
+            if state["error"]:
+                self._pop_state(req_id)
+                raise state["error"]
+            self._pop_state(req_id)
+            return list(state["data"])
+
+    def request_hist_ticks(
+        self,
+        contract,
+        start_str: str,
+        end_str: str,
+        max_ticks: int,
+        what_to_show: str,
+        use_rth: int,
+        timeout_s: float,
+    ):
+        with self._req_lock:
+            req_id, state = self._new_state("hist_ticks")
+            self.reqHistoricalTicks(
+                req_id,
+                contract,
+                start_str,
+                end_str,
+                max_ticks,
+                what_to_show,
+                use_rth,
+                False,
+                [],
+            )
+            if not state["event"].wait(timeout_s):
+                self.disconnect()
+                self._pop_state(req_id)
+                raise TimeoutError("Timed out waiting for historical ticks")
+            if state["error"]:
+                self._pop_state(req_id)
+                raise state["error"]
+            self._pop_state(req_id)
+            return list(state["data"])
+
+    def request_contract_details(self, contract, timeout_s: float):
+        with self._req_lock:
+            req_id, state = self._new_state("contract_details")
+            self.reqContractDetails(req_id, contract)
+            if not state["event"].wait(timeout_s):
+                self.disconnect()
+                self._pop_state(req_id)
+                raise TimeoutError("Timed out waiting for contract details")
+            if state["error"]:
+                self._pop_state(req_id)
+                raise state["error"]
+            self._pop_state(req_id)
+            return list(state["data"]), list(state["errors"])
+
+    def request_matching_symbols(self, pattern: str, timeout_s: float):
+        with self._req_lock:
+            req_id, state = self._new_state("matching_symbols")
+            self.reqMatchingSymbols(req_id, pattern)
+            if not state["event"].wait(timeout_s):
+                self.disconnect()
+                self._pop_state(req_id)
+                raise TimeoutError("Timed out waiting for matching symbols")
+            if state["error"]:
+                self._pop_state(req_id)
+                raise state["error"]
+            self._pop_state(req_id)
+            return list(state["data"]), list(state["errors"])
+
+
 def fetch_historical_dataframe(
     contract,
     end_datetime: str,
@@ -143,71 +394,76 @@ def fetch_historical_dataframe(
         date_format: "unix" (epoch seconds) or "datetime" (timezone-aware)
         timeout_s: max wait for response
     """
-    class _HistDataApp(EWrapper, EClient):
-        def __init__(self):
-            EClient.__init__(self, self)
-            self._ready = threading.Event()
-            self._done = threading.Event()
-            self._bars = []
-            self._error = None
-            self._errors = []
-            self._req_id = None
+    with _ib_session_lock:
+        global _ib_session
+        if _ib_session is None:
+            _ib_session = _IbSession()
+        session = _ib_session
 
-        def nextValidId(self, orderId):
-            self._req_id = orderId
-            self._ready.set()
-
-        def error(self, reqId, errorTime, errorCode, errorMsg, advancedOrderRejectJson=""):
-            self._errors.append((reqId, errorCode, errorMsg))
-            if self._error is None and errorCode not in (2104, 2106, 2158):
-                self._error = RuntimeError(f"IB error {errorCode}: {errorMsg}")
-                self._done.set()
-
-        def historicalData(self, reqId, bar):
-            if reqId == self._req_id:
-                '''if debug:
-                    try:
-                        print("bar.date:", bar.date)
-                    except Exception:
-                        pass'''
-                self._bars.append(bar)
-
-        def historicalDataEnd(self, reqId, start, end):
-            if reqId == self._req_id:
-                self._done.set()
-
-    app = _HistDataApp()
-    app.connect(host, port, client_id)
-    thread = threading.Thread(target=app.run, daemon=True)
-    thread.start()
-
-    if not app._ready.wait(timeout_s):
-        app.disconnect()
-        raise TimeoutError("Timed out waiting for nextValidId")
-
-    app.reqHistoricalData(
-        app._req_id,
-        contract,
-        end_datetime,
-        duration,
-        bar_size,
-        what_to_show,
-        use_rth,
-        format_date,
-        keep_up_to_date,
-        [],
+    session.connect_and_start(host, port, client_id, timeout_s)
+    bars = session.request_hist_data(
+        contract=contract,
+        end_datetime=end_datetime,
+        duration=duration,
+        bar_size=bar_size,
+        what_to_show=what_to_show,
+        use_rth=use_rth,
+        format_date=format_date,
+        keep_up_to_date=keep_up_to_date,
+        timeout_s=timeout_s,
     )
 
-    if not app._done.wait(timeout_s):
-        app.cancelHistoricalData(app._req_id)
-        app.disconnect()
-        raise TimeoutError("Timed out waiting for historical data")
+    return bars_to_dataframe(bars, tz=tz, date_format=date_format)
 
-    app.disconnect()
-    if app._error:
-        raise app._error
 
-    return bars_to_dataframe(app._bars, tz=tz, date_format=date_format)
+def fetch_historical_ticks_dataframe(
+    contract,
+    start_datetime,
+    end_datetime,
+    what_to_show: str = "BID_ASK",
+    use_rth: int = 0,
+    max_ticks: int = 1000,
+    host: str = "127.0.0.1",
+    port: int = 7497,
+    client_id: int = 0,
+    tz: str = "UTC",
+    timeout_s: float = 30.0,
+    debug: bool = False,
+):
+    def _fmt_dt(dt_val):
+        if hasattr(dt_val, "tzinfo") and dt_val.tzinfo is not None:
+            dt_val = dt_val.astimezone(dateutil_tz.UTC)
+        return dt_val.strftime("%Y%m%d-%H:%M:%S")
+
+    start_str = _fmt_dt(start_datetime) if start_datetime else ""
+    end_str = _fmt_dt(end_datetime) if end_datetime else ""
+
+    with _ib_session_lock:
+        global _ib_session
+        if _ib_session is None:
+            _ib_session = _IbSession()
+        session = _ib_session
+
+    session.connect_and_start(host, port, client_id, timeout_s)
+    ticks = session.request_hist_ticks(
+        contract=contract,
+        start_str=start_str,
+        end_str=end_str,
+        max_ticks=max_ticks,
+        what_to_show=what_to_show,
+        use_rth=use_rth,
+        timeout_s=timeout_s,
+    )
+
+    try:
+        import pandas as pd
+    except ImportError as exc:
+        raise ImportError("pandas is required to build a DataFrame from IB ticks") from exc
+
+    df = pd.DataFrame(ticks)
+    if "time" in df.columns:
+        df["time"] = pd.to_numeric(df["time"], errors="coerce").astype("Int64")
+    return df
 
 
 def fetch_contract_details(
@@ -217,54 +473,16 @@ def fetch_contract_details(
     client_id: int = 0,
     timeout_s: float = 10.0,
 ):
-    class _ContractDetailsApp(EWrapper, EClient):
-        def __init__(self):
-            EClient.__init__(self, self)
-            self._ready = threading.Event()
-            self._done = threading.Event()
-            self._details = []
-            self._error = None
-            self._errors = []
-            self._req_id = None
+    with _ib_session_lock:
+        global _ib_session
+        if _ib_session is None:
+            _ib_session = _IbSession()
+        session = _ib_session
 
-        def nextValidId(self, orderId):
-            self._req_id = orderId
-            self._ready.set()
+    session.connect_and_start(host, port, client_id, timeout_s)
+    details, errors = session.request_contract_details(contract, timeout_s=timeout_s)
 
-        def error(self, reqId, errorTime, errorCode, errorMsg, advancedOrderRejectJson=""):
-            self._errors.append((reqId, errorCode, errorMsg))
-            if self._error is None and errorCode not in (2104, 2106, 2158):
-                self._error = RuntimeError(f"IB error {errorCode}: {errorMsg}")
-                self._done.set()
-
-        def contractDetails(self, reqId, contractDetails):
-            if reqId == self._req_id:
-                self._details.append(contractDetails)
-
-        def contractDetailsEnd(self, reqId):
-            if reqId == self._req_id:
-                self._done.set()
-
-    app = _ContractDetailsApp()
-    app.connect(host, port, client_id)
-    thread = threading.Thread(target=app.run, daemon=True)
-    thread.start()
-
-    if not app._ready.wait(timeout_s):
-        app.disconnect()
-        raise TimeoutError("Timed out waiting for nextValidId")
-
-    app.reqContractDetails(app._req_id, contract)
-
-    if not app._done.wait(timeout_s):
-        app.disconnect()
-        raise TimeoutError("Timed out waiting for contract details")
-
-    app.disconnect()
-    '''if app._error:
-        raise app._error'''
-
-    return app._details, app._errors
+    return details, errors
 
 
 def debug_contract_details(
@@ -312,51 +530,16 @@ def fetch_matching_symbols(
     client_id: int = 0,
     timeout_s: float = 10.0,
 ):
-    class _MatchingSymbolsApp(EWrapper, EClient):
-        def __init__(self):
-            EClient.__init__(self, self)
-            self._ready = threading.Event()
-            self._done = threading.Event()
-            self._samples = []
-            self._error = None
-            self._errors = []
-            self._req_id = None
+    with _ib_session_lock:
+        global _ib_session
+        if _ib_session is None:
+            _ib_session = _IbSession()
+        session = _ib_session
 
-        def nextValidId(self, orderId):
-            self._req_id = orderId
-            self._ready.set()
+    session.connect_and_start(host, port, client_id, timeout_s)
+    samples, errors = session.request_matching_symbols(pattern, timeout_s=timeout_s)
 
-        def error(self, reqId, errorTime, errorCode, errorMsg, advancedOrderRejectJson=""):
-            self._errors.append((reqId, errorCode, errorMsg))
-            if self._error is None and errorCode not in (2104, 2106, 2158):
-                self._error = RuntimeError(f"IB error {errorCode}: {errorMsg}")
-                self._done.set()
-
-        def symbolSamples(self, reqId, contractDescriptions):
-            if reqId == self._req_id:
-                self._samples.extend(contractDescriptions)
-                self._done.set()
-
-    app = _MatchingSymbolsApp()
-    app.connect(host, port, client_id)
-    thread = threading.Thread(target=app.run, daemon=True)
-    thread.start()
-
-    if not app._ready.wait(timeout_s):
-        app.disconnect()
-        raise TimeoutError("Timed out waiting for nextValidId")
-
-    app.reqMatchingSymbols(app._req_id, pattern)
-
-    if not app._done.wait(timeout_s):
-        app.disconnect()
-        raise TimeoutError("Timed out waiting for matching symbols")
-
-    app.disconnect()
-    if app._error:
-        raise app._error
-
-    return app._samples, app._errors
+    return samples, errors
 
 
 def debug_matching_symbols(pattern: str, host: str = "127.0.0.1", port: int = 7497, client_id: int = 0, timeout_s: float = 10.0):

@@ -1,2 +1,5 @@
 *.csv
 *.png
+
+models
+performance_tracking
